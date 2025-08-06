@@ -371,3 +371,339 @@ class Database:
         except Exception as e:
             LOGGER.error(f"Unexpected error in insert_media: {e}")
             return None
+    # --------------------------------------------------------------------- #
+    #  SORTING WITH PAGINATION
+    # --------------------------------------------------------------------- #
+
+    async def sort_tv_shows(
+        self, sort_params: List[Tuple[str, str]], page: int, page_size: int
+    ) -> dict:
+        """Return paginated TV shows sorted by specified fields."""
+        await self._ensure_connection()
+
+        skip = (page - 1) * page_size
+        sort_criteria = [(field, ASCENDING if direction == "asc" else DESCENDING) for field, direction in sort_params]
+
+        pipeline = [
+            {"$sort": dict(sort_criteria)},
+            {
+                "$facet": {
+                    "metadata": [{"$count": "total_count"}],
+                    "data": [{"$skip": skip}, {"$limit": page_size}],
+                }
+            },
+        ]
+
+        try:
+            result = await self.tv_collection.aggregate(pipeline).to_list(1)
+            total_count = result[0]["metadata"][0]["total_count"] if result and result[0]["metadata"] else 0
+
+            tv_docs = [self._convert_object_id(doc) for doc in result[0]["data"]] if result else []
+            sorted_shows = [TVShowSchema(**doc) for doc in tv_docs]
+
+            return {"total_count": total_count, "tv_shows": sorted_shows}
+        except Exception as e:
+            LOGGER.error(f"Error sorting TV shows: {e}")
+            return {"total_count": 0, "tv_shows": []}
+
+    async def sort_movies(
+        self, sort_params: List[Tuple[str, str]], page: int, page_size: int
+    ) -> dict:
+        """Return paginated movies sorted by specified fields."""
+        await self._ensure_connection()
+
+        skip = (page - 1) * page_size
+        sort_criteria = [(field, ASCENDING if direction == "asc" else DESCENDING) for field, direction in sort_params]
+
+        pipeline = [
+            {"$sort": dict(sort_criteria)},
+            {
+                "$facet": {
+                    "metadata": [{"$count": "total_count"}],
+                    "data": [{"$skip": skip}, {"$limit": page_size}],
+                }
+            },
+        ]
+
+        try:
+            result = await self.movie_collection.aggregate(pipeline).to_list(1)
+            total_count = result[0]["metadata"][0]["total_count"] if result and result[0]["metadata"] else 0
+
+            movie_docs = [self._convert_object_id(doc) for doc in result[0]["data"]] if result else []
+            sorted_movies = [MovieSchema(**doc) for doc in movie_docs]
+
+            return {"total_count": total_count, "movies": sorted_movies}
+        except Exception as e:
+            LOGGER.error(f"Error sorting movies: {e}")
+            return {"total_count": 0, "movies": []}
+
+    # --------------------------------------------------------------------- #
+    #  SIMILAR MEDIA & SEARCH
+    # --------------------------------------------------------------------- #
+
+    async def find_similar_media(
+        self, tmdb_id: int, media_type: str, page: int = 1, page_size: int = 10
+    ) -> dict:
+        """Find media sharing genre overlap, ordered by match count & rating."""
+        await self._ensure_connection()
+
+        collection = self.movie_collection if media_type == "movie" else self.tv_collection
+
+        try:
+            parent_media = await collection.find_one({"tmdb_id": tmdb_id})
+            if not parent_media:
+                raise HTTPException(status_code=404, detail="Media not found")
+
+            parent_genres = parent_media.get("genres", [])
+            if not parent_genres:
+                return {"total_count": 0, "similar_media": []}
+
+            skip = (page - 1) * page_size
+            pipeline = [
+                {
+                    "$match": {
+                        "tmdb_id": {"$ne": tmdb_id},
+                        "genres": {"$in": parent_genres},
+                    }
+                },
+                {
+                    "$addFields": {
+                        "genreMatchCount": {"$size": {"$setIntersection": ["$genres", parent_genres]}}
+                    }
+                },
+                {"$sort": {"genreMatchCount": -1, "rating": -1}},
+                {
+                    "$facet": {
+                        "metadata": [{"$count": "total_count"}],
+                        "data": [{"$skip": skip}, {"$limit": page_size}],
+                    }
+                },
+            ]
+
+            result = await collection.aggregate(pipeline).to_list(1)
+            total_count = result[0]["metadata"][0]["total_count"] if result and result[0]["metadata"] else 0
+            similar_media = [self._convert_object_id(doc) for doc in result[0]["data"]] if result else []
+
+            return {"total_count": total_count, "similar_media": similar_media}
+        except HTTPException:
+            raise
+        except Exception as e:
+            LOGGER.error(f"Error finding similar media: {e}")
+            return {"total_count": 0, "similar_media": []}
+
+    async def search_documents(self, query: str, page: int, page_size: int) -> dict:
+        """Fuzzy search by title or uploaded file name across movies & TV."""
+        await self._ensure_connection()
+
+        skip = (page - 1) * page_size
+        words = query.split()
+        regex_query = {"$regex": ".*" + ".*".join(words) + ".*", "$options": "i"}
+
+        tv_pipeline = [
+            {
+                "$match": {
+                    "$or": [{"title": regex_query}, {"seasons.episodes.telegram.name": regex_query}]
+                }
+            },
+            {
+                "$project": {
+                    "_id": 1,
+                    "tmdb_id": 1,
+                    "title": 1,
+                    "genres": 1,
+                    "rating": 1,
+                    "release_year": 1,
+                    "poster": 1,
+                    "backdrop": 1,
+                    "description": 1,
+                    "total_seasons": 1,
+                    "total_episodes": 1,
+                    "media_type": 1,
+                }
+            },
+        ]
+
+        movie_pipeline = [
+            {
+                "$match": {"$or": [{"title": regex_query}, {"telegram.name": regex_query}]}
+            },
+            {
+                "$project": {
+                    "_id": 1,
+                    "tmdb_id": 1,
+                    "title": 1,
+                    "genres": 1,
+                    "rating": 1,
+                    "release_year": 1,
+                    "poster": 1,
+                    "backdrop": 1,
+                    "description": 1,
+                    "media_type": 1,
+                }
+            },
+        ]
+
+        try:
+            tv_results = await self.tv_collection.aggregate(tv_pipeline + [{"$skip": skip}, {"$limit": page_size}]).to_list(None)
+            movie_results = await self.movie_collection.aggregate(movie_pipeline + [{"$skip": skip}, {"$limit": page_size}]).to_list(None)
+
+            combined = tv_results + movie_results
+            combined = [self._convert_object_id(doc) for doc in combined]
+
+            return {"total_count": len(combined), "results": combined}
+        except Exception as e:
+            LOGGER.error(f"Error searching documents: {e}")
+            return {"total_count": 0, "results": []}
+
+    # --------------------------------------------------------------------- #
+    #  DETAILS & QUALITY ENDPOINTS
+    # --------------------------------------------------------------------- #
+
+    async def get_media_details(
+        self,
+        tmdb_id: int,
+        season_number: Optional[int] = None,
+        episode_number: Optional[int] = None,
+    ) -> Optional[dict]:
+        """Return movie details or TV show / season / episode details."""
+        await self._ensure_connection()
+
+        try:
+            # Episode-level
+            if episode_number is not None and season_number is not None:
+                tv_show = await self.tv_collection.find_one({"tmdb_id": tmdb_id})
+                if not tv_show:
+                    return None
+                for season in tv_show.get("seasons", []):
+                    if season.get("season_number") == season_number:
+                        for episode in season.get("episodes", []):
+                            if episode.get("episode_number") == episode_number:
+                                details = self._convert_object_id(episode)
+                                details.update(
+                                    {
+                                        "tmdb_id": tmdb_id,
+                                        "type": "tv",
+                                        "season_number": season_number,
+                                        "episode_number": episode_number,
+                                        "backdrop": episode.get("episode_backdrop"),
+                                    }
+                                )
+                                return details
+                return None
+
+            # Season-level
+            if season_number is not None:
+                tv_show = await self.tv_collection.find_one({"tmdb_id": tmdb_id})
+                if not tv_show:
+                    return None
+                for season in tv_show.get("seasons", []):
+                    if season.get("season_number") == season_number:
+                        details = self._convert_object_id(season)
+                        details.update({"tmdb_id": tmdb_id, "type": "tv", "season_number": season_number})
+                        return details
+                return None
+
+            # Whole show or movie
+            tv_doc = await self.tv_collection.find_one({"tmdb_id": tmdb_id})
+            if tv_doc:
+                tv_doc = self._convert_object_id(tv_doc)
+                tv_doc["type"] = "tv"
+                return tv_doc
+
+            movie_doc = await self.movie_collection.find_one({"tmdb_id": tmdb_id})
+            if movie_doc:
+                movie_doc = self._convert_object_id(movie_doc)
+                movie_doc["type"] = "movie"
+                return movie_doc
+
+            return None
+        except Exception as e:
+            LOGGER.error(f"Error getting media details: {e}")
+            return None
+
+    async def get_quality_details(
+        self,
+        tmdb_id: int,
+        quality: str,
+        season: Optional[int] = None,
+        episode: Optional[int] = None,
+    ) -> List[Dict[str, str]]:
+        """Return telegram id & filename pairs matching quality filter."""
+        await self._ensure_connection()
+
+        try:
+            # Movie case
+            if season is None:
+                doc = await self.movie_collection.find_one({"tmdb_id": tmdb_id}, {"telegram": 1})
+                if not doc:
+                    return []
+                return [
+                    {"id": item["id"], "name": item["name"]}
+                    for item in doc.get("telegram", [])
+                    if item["quality"] == quality
+                ]
+
+            # TV show case
+            doc = await self.tv_collection.find_one({"tmdb_id": tmdb_id}, {"seasons": 1})
+            if not doc:
+                return []
+
+            results = []
+            for s in doc.get("seasons", []):
+                if s["season_number"] == season:
+                    episodes = s.get("episodes", [])
+                    if episode is not None:
+                        episodes = [ep for ep in episodes if ep["episode_number"] == episode]
+
+                    for ep in episodes:
+                        results.extend(
+                            [
+                                {"id": t["id"], "name": t["name"]}
+                                for t in ep.get("telegram", [])
+                                if t["quality"] == quality
+                            ]
+                        )
+            return results
+        except Exception as e:
+            LOGGER.error(f"Error getting quality details: {e}")
+            return []
+
+    # --------------------------------------------------------------------- #
+    #  DELETE
+    # --------------------------------------------------------------------- #
+
+    async def delete_document(self, media_type: str, tmdb_id: int) -> bool:
+        """Delete a movie or TV show document by tmdb_id."""
+        await self._ensure_connection()
+
+        try:
+            if media_type == "mov":
+                LOGGER.debug(f"Deleting movie with tmdb_id: {tmdb_id}")
+                result = await self.movie_collection.delete_one({"tmdb_id": tmdb_id})
+            else:
+                LOGGER.debug(f"Deleting TV show with tmdb_id: {tmdb_id}")
+                result = await self.tv_collection.delete_one({"tmdb_id": tmdb_id})
+
+            if result.deleted_count > 0:
+                LOGGER.info(f"{media_type} with tmdb_id {tmdb_id} deleted successfully.")
+                return True
+
+            LOGGER.info(f"No document found with tmdb_id {tmdb_id}.")
+            return False
+        except Exception as e:
+            LOGGER.error(f"Error deleting document: {e}")
+            return False
+
+    # --------------------------------------------------------------------- #
+    #  STATISTICS
+    # --------------------------------------------------------------------- #
+
+    async def get_movie_count(self) -> int:
+        """Return total number of movie documents (for /stats command)."""
+        await self._ensure_connection()
+        return await self.movie_collection.count_documents({})
+
+    async def get_tv_count(self) -> int:
+        """Return total number of TV show documents (for /stats command)."""
+        await self._ensure_connection()
+        return await self.tv_collection.count_documents({})
