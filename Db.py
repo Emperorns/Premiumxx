@@ -707,3 +707,59 @@ class Database:
         """Return total number of TV show documents (for /stats command)."""
         await self._ensure_connection()
         return await self.tv_collection.count_documents({})
+    # --------------------------------------------------------------------- #
+    #  PREMIUM USERS: CREATE, VERIFY, COUNT
+    # --------------------------------------------------------------------- #
+
+    async def create_premium_user(self, email: str, password: str, expiry_days: int):
+        """
+        Create a new premium user in premium_users collection.
+        Password is hashed via bcrypt.
+        """
+        await self._ensure_connection()
+
+        existing = await self.premium_users_collection.find_one({"email": email})
+        if existing:
+            raise Exception(f"Premium user with email {email} already exists.")
+
+        # Hash the password
+        hashed_password = pwd_ctx.hash(password)
+        expires_at = datetime.utcnow() + timedelta(days=expiry_days)
+
+        user_data = {
+            "email": email,
+            "password": hashed_password,
+            "expires_at": expires_at,
+            "created_at": datetime.utcnow()
+        }
+        await self.premium_users_collection.insert_one(user_data)
+
+    async def verify_premium_user(self, email: str, password: str) -> bool:
+        """
+        Verify premium user credentials.
+        Returns True on successful password+expiry match, False otherwise.
+        """
+        await self._ensure_connection()
+        user = await self.premium_users_collection.find_one({"email": email})
+        if not user or "password" not in user:
+            return False
+        try:
+            pw_ok = pwd_ctx.verify(password, user["password"])
+            time_ok = user["expires_at"] > datetime.utcnow() if "expires_at" in user else False
+            return pw_ok and time_ok
+        except Exception:
+            return False
+
+    async def get_premium_user_count(self) -> int:
+        """Return total number of premium users in the DB."""
+        await self._ensure_connection()
+        return await self.premium_users_collection.count_documents({})
+
+    async def delete_premium_user(self, email: str):
+        """Manually delete a premium user, if needed."""
+        await self._ensure_connection()
+        await self.premium_users_collection.delete_one({"email": email})
+
+# -------------------------------------------------------------------------- #
+# You can put any additional helper utilities or methods needed for your app #
+# -------------------------------------------------------------------------- #
