@@ -1,62 +1,39 @@
-import { MongoClient } from "mongodb";
+      // ---------- 1. MongoDB Atlas Data API settings ----------
+const ATLAS_DATA_API_URL = "https://data.mongodb-api.com/app/ruvjfxpg/endpoint/data/v1/action/findOne";
+const ATLAS_API_KEY = "a17e467d-5923-401a-a70e-1981012deafd";
+const DB_NAME = "projectS";
+const COLLECTION_NAME = "premium_users";
+const DATASOURCE = "Cluster0"; // default source name
 
-/* ---------- 1. Hard-coded connection details ---------- */
-const MONGODB_URI =
-  "mongodb+srv://nehal969797:nehalsingh969797@cluster0.b2r41qb.mongodb.net/?retryWrites=true&w=majority&appName=Cluster0";
-
-const DB_NAME         = "project5";        // <-- change if your DB name differs
-const COLLECTION_NAME = "premium_users";   // should match your collection
-
-/* ---------- 2. Lazy, cached Mongo client ---------- */
-let cachedClient;
-let cachedCollection;
-
-async function getCollection() {
-  if (cachedCollection) return cachedCollection;
-
-  if (!cachedClient) {
-    cachedClient = new MongoClient(MONGODB_URI, {
-      serverSelectionTimeoutMS: 5_000
-    });
-    await cachedClient.connect();
-  }
-  cachedCollection = cachedClient.db(DB_NAME).collection(COLLECTION_NAME);
-  return cachedCollection;
-}
-
-/* ---------- 3. Utility for consistent JSON responses ---------- */
+// ---------- 2. JSON response helper ----------
 function json(data, status = 200) {
   return new Response(JSON.stringify(data), {
     status,
     headers: {
       "Content-Type": "application/json",
-      "Access-Control-Allow-Origin": "*"
+      "Access-Control-Allow-Origin": "*",
+      "Access-Control-Allow-Headers": "Content-Type",
+      "Access-Control-Allow-Methods": "GET,POST,OPTIONS",
     }
   });
 }
 
-/* ---------- 4. Worker entry-point ---------- */
+// ---------- 3. Cloudflare Worker handler ----------
 export default {
   async fetch(request) {
     const { pathname, searchParams } = new URL(request.url);
 
-    /* CORS pre-flight */
+    // Handle CORS preflight
     if (request.method === "OPTIONS") {
-      return new Response(null, {
-        headers: {
-          "Access-Control-Allow-Origin": "*",
-          "Access-Control-Allow-Methods": "GET,POST,OPTIONS",
-          "Access-Control-Allow-Headers": "Content-Type"
-        }
-      });
+      return json({}, 204); // No Content
     }
 
-    /* Only one route:  /check  */
+    // Allow only /check path
     if (pathname !== "/check") {
       return json({ ok: false, message: "Not found" }, 404);
     }
 
-    /* Accept either GET ?email=... or POST { email: ... } */
+    // Parse email from GET or POST
     let email =
       request.method === "GET"
         ? searchParams.get("email")
@@ -66,17 +43,34 @@ export default {
       return json({ ok: false, message: "`email` is required" }, 400);
     }
 
+    // ---------- 4. Perform query via Data API ----------
     try {
-      const col  = await getCollection();
-      const user = await col.findOne({ email });
+      const query = {
+        dataSource: DATASOURCE,
+        database: DB_NAME,
+        collection: COLLECTION_NAME,
+        filter: { email },
+      };
 
-      if (!user) {
+      const apiResponse = await fetch(ATLAS_DATA_API_URL, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "api-key": ATLAS_API_KEY,
+        },
+        body: JSON.stringify(query),
+      });
+
+      const result = await apiResponse.json();
+
+      if (!result.document) {
         return json({ ok: false, message: "Email not found" }, 404);
       }
 
-      return json({ ok: true, data: user });
+      return json({ ok: true, data: result.document });
+
     } catch (err) {
-      return json({ ok: false, message: err.message }, 500);
+      return json({ ok: false, message: err.message || "Internal server error" }, 500);
     }
   }
 };
